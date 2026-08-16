@@ -44,6 +44,10 @@ gradle build
 
 产物在 `build/libs/cmpc-contraption-compat-<版本>.jar`。
 
+> 如果 Windows 杀软在构建时打印一段 `AccessDeniedException`（zipfs 关闭时的
+> `toRealPath` 报错），不影响构建结果——构建脚本已 fork 独立 javac 进程绕过，
+> 看到 `BUILD SUCCESSFUL` 即代表成功。
+
 > 提示：路径用正斜杠（`D:/MC/.minecraft`），否则反斜杠会被 Properties 转义吃掉。
 > 也支持命令行覆盖：`gradle build -Pmc_home=D:/MC/.minecraft -Ppack_mods=D:/MC/.minecraft/versions/Mechanomania/mods`
 
