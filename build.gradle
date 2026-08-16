@@ -1,0 +1,203 @@
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.util.jar.JarOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipInputStream
+
+plugins {
+    id 'java-library'
+}
+
+version = mod_version
+group = 'cmpc.contraption.compat'
+
+base {
+    archivesName = 'cmpc-contraption-compat'
+}
+
+// ---------------------------------------------------------------------------
+// 纯离线构建：不依赖 ModDevGradle，不联网下载任何东西。
+// 编译用类直接取自你的 Minecraft 实例：
+//   - MC / NeoForge / Mixin / Guava 等  -> mc_home/libraries（按 1.21.1 限定）
+//   - Create / CMPC / Sable 三个前置模组 -> pack_mods
+//   - Ponder / Sable Companion 等内嵌库  -> 自动从 create/sable 的 jarjar 里解包
+// 路径从 local.properties 读取（也支持 -Pmc_home=... -Ppack_mods=... 覆盖）。
+// ---------------------------------------------------------------------------
+
+def props = new Properties()
+def localPropsFile = rootProject.file('local.properties')
+if (localPropsFile.exists()) {
+    localPropsFile.withInputStream { props.load(it) }
+}
+def mcHome = (project.hasProperty('mc_home') ? project.property('mc_home') : props.getProperty('mc_home')) as String
+def packMods = (project.hasProperty('pack_mods') ? project.property('pack_mods') : props.getProperty('pack_mods')) as String
+
+if (!mcHome || !packMods) {
+    throw new GradleException(
+        '缺少 local.properties（或 -Pmc_home=... -Ppack_mods=...）。' +
+        '请参考 local.properties.example 填写你的 Minecraft 实例路径。')
+}
+
+def createJar = file("${packMods}/create-1.21.1-6.0.10.jar")
+def cmpcJar = file("${packMods}/cmpackagecouriers-neoforge-2.3.0.jar")
+def sableJar = file("${packMods}/sable-neoforge-1.21.1-2.0.3.jar")
+
+// ---------------------------------------------------------------------------
+// 工具方法：从 mod jar 的 META-INF/jarjar 里解出内嵌库的类
+// ---------------------------------------------------------------------------
+def extractInnerJars(File sourceJar, String innerNamePart, File destDir, String pathFilter) {
+    new ZipFile(sourceJar).withCloseable { outer ->
+        outer.entries().findAll {
+            it.name.startsWith('META-INF/jarjar/') && it.name.contains(innerNamePart) && it.name.endsWith('.jar')
+        }.each { entry ->
+            def zis = new ZipInputStream(new ByteArrayInputStream(outer.getInputStream(entry).bytes))
+            def e = null
+            while ((e = zis.nextEntry) != null) {
+                if (!e.directory && e.name.startsWith(pathFilter)) {
+                    def f = new File(destDir, e.name)
+                    f.parentFile.mkdirs()
+                    f.bytes = zis.readAllBytes()
+                }
+                zis.closeEntry()
+            }
+            zis.close()
+        }
+    }
+}
+
+// Ponder 和 Sable Companion 类都藏在内嵌 jarjar 里，javac 读不到，
+// 这里解出来重新打两个独立的 lib jar 给编译用。
+def packDir(File dir, File outJar, String pathFilter) {
+    outJar.parentFile.mkdirs()
+    def jarOut = new JarOutputStream(new FileOutputStream(outJar))
+    dir.eachFileRecurse { f ->
+        if (f.isFile()) {
+            def rel = dir.toPath().relativize(f.toPath()).toString().replace('\\', '/')
+            if (rel.startsWith(pathFilter)) {
+                jarOut.putNextEntry(new ZipEntry(rel))
+                jarOut.write(f.bytes)
+                jarOut.closeEntry()
+            }
+        }
+    }
+    jarOut.close()
+}
+
+// 等待文件不再被杀软临时锁定（Windows Defender 实时扫描会短暂锁新 jar）
+def waitUnlocked(List<File> files, int maxSeconds) {
+    for (int i = 0; i < maxSeconds * 4; i++) {
+        def allOk = files.every { f ->
+            try {
+                def zf = new ZipFile(f)
+                def ok = zf.size() > 0
+                zf.close()
+                ok
+            } catch (Throwable t) {
+                false
+            }
+        }
+        if (allOk) return
+        Thread.sleep(250)
+    }
+}
+tasks.register('extractEmbeddedLibs') {
+    def workDir = layout.buildDirectory.dir('embedded-libs/classes')
+    def ponderLib = layout.buildDirectory.file('embedded-libs/ponder-lib.jar')
+    def sableCompanionLib = layout.buildDirectory.file('embedded-libs/sable-companion-lib.jar')
+    inputs.files(createJar, sableJar)
+    outputs.files(ponderLib, sableCompanionLib)
+    doLast {
+        def dir = workDir.get().asFile
+        dir.deleteDir()
+        extractInnerJars(createJar, 'ponder-', dir, 'net/createmod/ponder/')
+        extractInnerJars(sableJar, 'sable-companion-', dir, 'dev/ryanhcode/sable/companion/')
+        packDir(dir, ponderLib.get().asFile, 'net/createmod/ponder/')
+        packDir(dir, sableCompanionLib.get().asFile, 'dev/ryanhcode/sable/companion/')
+        // 杀软的实时扫描在写入后才触发，探测通过不代表锁不会再出现，
+        // 再固定等几秒，确保 javac 开始读时锁已释放。
+        waitUnlocked([ponderLib.get().asFile, sableCompanionLib.get().asFile], 30)
+        Thread.sleep(5000)
+    }
+}
+
+// MC / NeoForge / Mixin / Guava 等：精确到版本（.minecraft/libraries 里往往
+// 同时存在多个 MC/NeoForge 版本，通配扫描会导致 javac 用错旧类）。
+// NeoForge 版本来自 gradle.properties 的 neo_version；换版本改那里即可。
+// 若报"找不到符号"，把下面版本改成你实例 libraries 里实际存在的版本。
+def mclibs = files(
+    "${mcHome}/libraries/net/minecraft/client/1.21.1-20240808.144430/client-1.21.1-20240808.144430-srg.jar",
+    "${mcHome}/libraries/net/neoforged/neoforge/${neo_version}/neoforge-${neo_version}-universal.jar",
+    "${mcHome}/libraries/net/neoforged/neoforge/${neo_version}/neoforge-${neo_version}-client.jar",
+    "${mcHome}/libraries/net/neoforged/fancymodloader/loader/4.0.42/loader-4.0.42.jar",
+    "${mcHome}/libraries/net/neoforged/bus/8.0.5/bus-8.0.5.jar",
+    "${mcHome}/libraries/net/neoforged/mergetool/2.0.0/mergetool-2.0.0-api.jar",
+    "${mcHome}/libraries/com/google/guava/guava/32.1.2-jre/guava-32.1.2-jre.jar",
+    "${mcHome}/libraries/net/fabricmc/sponge-mixin/0.15.2+mixin.0.8.7/sponge-mixin-0.15.2+mixin.0.8.7.jar",
+    "${mcHome}/libraries/org/slf4j/slf4j-api/2.0.17/slf4j-api-2.0.17.jar",
+    "${mcHome}/libraries/org/joml/joml/1.10.5/joml-1.10.5.jar"
+)
+
+dependencies {
+    // 前置模组（精确版本，见 README）
+    compileOnly files(createJar, cmpcJar, sableJar)
+    // 内嵌库（自动解包的内嵌 jar）
+    compileOnly files(
+        layout.buildDirectory.file('embedded-libs/ponder-lib.jar'),
+        layout.buildDirectory.file('embedded-libs/sable-companion-lib.jar')
+    )
+    // MC / NeoForge / FML / Mixin / Guava 等
+    compileOnly mclibs
+}
+
+// 杀软扫描是延迟触发的，编译前再兜底等一次
+tasks.named('compileJava') {
+    doFirst {
+        waitUnlocked([
+            layout.buildDirectory.file('embedded-libs/ponder-lib.jar').get().asFile,
+            layout.buildDirectory.file('embedded-libs/sable-companion-lib.jar').get().asFile
+        ], 15)
+    }
+}
+
+compileJava.dependsOn('extractEmbeddedLibs')
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    // 所有 mixin 都是 remap=false、不生成 refmap，不需要注解处理器
+    options.compilerArgs += ['-proc:none']
+    // 本环境（Windows 杀软）下内嵌 javac 关闭 zipfs 时 toRealPath 会抛
+    // AccessDeniedException 导致任务失败；fork 独立 javac 进程可绕过
+    // （进程内异常只打印不改变退出码）。
+    options.fork = true
+    options.forkOptions.javaHome = file(System.getenv('JAVA_HOME') ?: System.getProperty('java.home'))
+    options.incremental = false
+}
+
+tasks.named('processResources') {
+    var replaceProperties = [
+            minecraft_version: minecraft_version,
+            neo_version      : neo_version,
+            mod_id           : mod_id,
+            mod_name         : mod_name,
+            mod_version      : mod_version,
+            mod_authors      : mod_authors,
+    ]
+    inputs.properties replaceProperties
+    filesMatching(['META-INF/neoforge.mods.toml', '*.mixins.json']) {
+        expand replaceProperties
+    }
+}
+
+// 方便排查：打印实际编译 classpath
+tasks.register('printClasspath') {
+    doLast {
+        sourceSets.main.compileClasspath.each { println it.absolutePath }
+    }
+}

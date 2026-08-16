@@ -1,0 +1,7 @@
+# 复制本文件为 local.properties 并改成你自己的路径（已提交的文件不包含真实路径）
+# 路径用正斜杠（/）或双反斜杠（\\\\），否则反斜杠会被 Properties 吃掉
+#
+# Minecraft 实例目录（.minecraft）
+mc_home=D:/MC/.minecraft
+# 整合包 mods 目录（Create / CMPC / Sable 三个 jar 所在处）
+pack_mods=D:/MC/.minecraft/versions/Mechanomania/mods

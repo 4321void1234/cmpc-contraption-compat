@@ -1,0 +1,20 @@
+# Gradle
+.gradle/
+build/
+out/
+
+# 本机路径（包含真实绝对路径，不入库）
+local.properties
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.classpath
+.project
+.settings/
+bin/
+
+# 系统
+Thumbs.db
+.DS_Store
